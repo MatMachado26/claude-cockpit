@@ -2,7 +2,7 @@
 import type { Elements } from 'claude-code'
 
 import { fmtDur, fmtResetIn, fmtTokens, fmtUsd, prettyModel, safe, secondOf } from './format'
-import type { AgentRow, BgJob, Limit, Live, LogLine, Task, Usage } from '../types'
+import type { AgentRow, BgJob, Limit, Live, LogLine, Task, TeamDone, Usage } from '../types'
 
 const C = {
   pink: '#f472b6', purple: '#8b5cf6', cyan: '#22d3ee', title: '#e879f9', card: '#232220', tile: '#2d2b28',
@@ -14,6 +14,8 @@ const LOG_ROWS = 6
 const MAX_TREE = 90_000
 const FULL_AGENTS = 12
 const DESC_MAX = 60
+const DONE_CARDS = 4
+const DONE_ROWS = 20
 const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s)
 
 /** Largura útil do cartão: painel menos margem, borda e respiro (1+1+1 de cada lado). */
@@ -80,15 +82,16 @@ export type PanelData = {
   x: Live; u: Usage; entries: LogLine[]; agents: AgentRow[]; plan: Task[]; jobs: BgJob[]
   now: number; cols: number; version: string; isBusy: boolean; isWaiting: boolean
   stageLabel: string; mood: { label: string; dot: string; color: string }
+  done: TeamDone; onToggleDone: () => unknown
 }
 
 export const drawPanel = (
-  els: Pick<Elements['terminal'], 'Box' | 'Text'>,
+  els: Pick<Elements['terminal'], 'Box' | 'Text'> & Partial<Pick<Elements['terminal'], 'Button'>>,
   Svg: Elements['desktop']['Svg'] | null,
   mascot: unknown,
   d: PanelData,
 ) => {
-  const { Box, Text } = els
+  const { Box, Text, Button } = els
   const { x, u, now } = d
   const W = cardWidth(d.cols)
   // No app a fonte é proporcional: lá o painel usa a célula monoespaçada e cartões com borda.
@@ -216,8 +219,11 @@ export const drawPanel = (
 
   // ── EQUIPE ──
   const running = d.agents.filter(a => !a.isDone)
-  const team = [...running, ...d.agents.filter(a => a.isDone).reverse()]
+  const finished = d.agents.filter(a => a.isDone).sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
+  const recent = finished.filter(a => (a.endedAt ?? 0) >= d.done.foldedBefore).slice(0, DONE_CARDS)
+  const { dropped } = d.done
   const Wa = isLarge ? Math.floor(W / 2) - 1 : W
+  /** 'line': cartão de uma linha, o menor desenho de quem está rodando. */
   type Mode = 'full' | 'short' | 'line'
   const agentBlock = (a: AgentRow, index: number, mode: Mode) => {
     const isShort = mode === 'short'
@@ -283,18 +289,16 @@ export const drawPanel = (
     const progress = <Text color={total > 0 ? undefined : color}>{label}{!isShort && tail ? <Text dimColor>{tail}</Text> : null}</Text>
     const glyph = !a.isDone ? spin : isFail ? '✖' : '✔'
     if (mode === 'line') {
-      // Último recurso: um só Text por ajudante, com o esforço numa linha própria.
       const time = a.startedAt === 0 ? '—' : fmtDur(a.startedAt, a.endedAt ?? now)
+      const line = `${glyph} ${clip(name, Math.max(4, inner - time.length - 5))} · ${time}`
       return (
-        <Box width={isLarge ? '50%' : '100%'} paddingRight={gutter}>
-          <Text color={color}>
-            {[
-              `${glyph} ${time} ${name}`,
-              `  ${model}${effortName ? ` · ${effortName}` : ''}`,
-              `  ${label}${errors}`,
-              ...(a.isDone ? [] : [`  ↳ ${a.last}`]),
-            ].map(line => clip(line, Wa - 1)).join('\n')}
-          </Text>
+        <Box flexDirection="column" width={isLarge ? '50%' : '100%'} paddingRight={gutter} marginBottom={isDesktop ? 0.25 : 0}>
+          <Box flexDirection="row" backgroundColor={C.tile}>
+            {isDesktop ? <Box width={STRIPE_W} flexShrink={0} backgroundColor={color} /> : null}
+            <Box flexShrink={1} minWidth={0} paddingX={isDesktop ? 1 : 0}>
+              <Text color={color} wrap="truncate">{isDesktop ? line : `▌${line}`}</Text>
+            </Box>
+          </Box>
         </Box>
       )
     }
@@ -353,15 +357,58 @@ export const drawPanel = (
     )
   }
   const bgRunning = d.jobs.filter(j => j.status === 'running').length
-  const isTeamEmpty = d.agents.length === 0 && d.jobs.length === 0
+  const isTeamEmpty = d.agents.length === 0 && d.jobs.length === 0 && dropped.n === 0
   const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`
   const activeCount = plural(running.length, 'ativo')
-  const readyCount = `${activeCount} · ${plural(d.agents.length - running.length, 'pronto')}`
-  const teamCard = (modeOf: (index: number) => Mode | null) => card('🤖 EQUIPE', isTeamEmpty ? 'vazia' : W < 34 ? activeCount : readyCount,
+  const readyCount = `${activeCount} · ${plural(finished.length + dropped.n, 'pronto')}`
+  /** Linha-resumo dos concluídos sem cartão e, aberta, uma linha por ajudante. */
+  const summary = (cards: AgentRow[], isOpen: boolean) => {
+    const rest = finished.filter(a => !cards.includes(a))
+    const total = rest.length + dropped.n
+    if (total === 0) return null
+    const isFail = (a: AgentRow) => a.last.startsWith('✖')
+    const failed = dropped.failed + rest.filter(isFail).length
+    const errors = dropped.errors + rest.reduce((sum, a) => sum + a.errors, 0)
+    const listed = [...rest].sort((a, b) => Number(isFail(b)) - Number(isFail(a))).slice(0, DONE_ROWS)
+    return (
+      <Box flexDirection="column" marginBottom={0.25}>
+        <Box flexDirection="row" backgroundColor={C.tile}>
+          {isDesktop ? <Box width={STRIPE_W} flexShrink={0} backgroundColor={C.ok} /> : null}
+          <Box flexDirection="row" flexGrow={1} flexShrink={1} minWidth={0} columnGap={1} justifyContent="space-between" paddingX={1}>
+            <Box flexShrink={1} minWidth={0}>
+              <Text>
+                <Text color={C.ok}>{`✔ ${plural(total, 'concluído')} antes`}</Text>
+                {failed > 0 ? <Text color={C.bad}>{` · ${failed} ${failed === 1 ? 'falhou' : 'falharam'}`}</Text> : null}
+                {errors > 0 ? <Text dimColor>{` · ${plural(errors, 'erro')}`}</Text> : null}
+              </Text>
+            </Box>
+            <Box flexShrink={0}>{Button
+              ? <Button key="team:done" plain={isDesktop ? undefined : true} onPress={d.onToggleDone}><Text>{d.done.isOpen ? 'Ocultar' : 'Ver'}</Text></Button>
+              : <Text dimColor>sem botão para abrir</Text>}</Box>
+          </Box>
+        </Box>
+        {isOpen ? listed.map(a => {
+          const time = a.startedAt === 0 ? '—' : fmtDur(a.startedAt, a.endedAt ?? now)
+          const tail = ` · ${time}${a.errors > 0 ? ` · ${plural(a.errors, 'erro')}` : ''}`
+          return <Text wrap="truncate" color={isFail(a) ? C.bad : undefined} dimColor={!isFail(a)}>{`${isFail(a) ? '✖' : '✔'} ${clip(a.description || a.type, Math.max(8, W - tail.length - 2))}${tail}`}</Text>
+        }) : null}
+        {isOpen && total > listed.length ? dim(`… +${total - listed.length}`) : null}
+      </Box>
+    )
+  }
+  type Level = { full: number; short: number; shown: number; cards: number; isOpen: boolean }
+  const teamCard = ({ full, short, shown, cards, isOpen }: Level) => {
+    const done = recent.slice(0, cards)
+    const drawn = [
+      ...running.slice(0, shown).map((a, i) => agentBlock(a, i, i < full ? 'full' : i < short ? 'short' : 'line')),
+      ...done.map((a, i) => agentBlock(a, Math.min(shown, running.length) + i, 'short')),
+    ]
+    return card('🤖 EQUIPE', isTeamEmpty ? 'vazia' : W < 34 ? activeCount : readyCount,
     running.length + bgRunning > 0 ? C.cyan : C.edge, C.cyan, [
       isTeamEmpty ? dim('Nenhum ajudante nem tarefa em segundo plano.') : null,
-      team.length > 0 ? <Box flexDirection="row" flexWrap="wrap">{team.map((a, i) => { const mode = modeOf(i); return mode ? agentBlock(a, i, mode) : null })}</Box> : null,
-      team.some((_, i) => modeOf(i) === null) ? dim(`… +${team.filter((_, i) => modeOf(i) === null).length} ajudantes`) : null,
+      drawn.length > 0 ? <Box flexDirection="row" flexWrap="wrap">{drawn}</Box> : null,
+      running.length > shown ? dim(`… +${running.length - shown} rodando`) : null,
+      summary(done, isOpen),
       d.jobs.length > 0 ? row(<Text bold color={C.cyan} wrap="truncate">🌙 Segundo plano</Text>, <Text dimColor>{`${bgRunning} rodando`}</Text>) : null,
       ...d.jobs.map(j => {
         const color = j.status === 'running' ? C.cyan : j.status === 'completed' ? C.ok : C.bad
@@ -372,6 +419,7 @@ export const drawPanel = (
         )
       }),
     ])
+  }
 
   // ── RECURSOS ──
   const used = u.tokens !== null && u.window ? (u.tokens / u.window) * 100 : 0
@@ -480,31 +528,33 @@ export const drawPanel = (
       )
     }))
 
-  const tree = (full: number, visible: number, shown = team.length) => (
+  const tree = (level: Level) => (
     <Box {...(isDesktop ? { mono: true } : {})} flexDirection="column" paddingX={1}>
       {brand}
       {stage}
       {nowCard}
-      {teamCard(i => (i < full ? 'full' : i < visible ? 'short' : i < shown ? 'line' : null))}
+      {teamCard(level)}
       {resources}
       {session}
       {timeline}
     </Box>
   )
-  // Os encerrados vêm no fim da lista: são os primeiros a encolher.
-  const all = team.length
-  const levels: [number, number, number?][] = [
-    [FULL_AGENTS, all], [8, all], [4, all], [0, all], [0, 35], [0, 30], [0, 25],
-    [0, running.length], [0, Math.min(running.length, 20)], [0, Math.min(running.length, 10)], [0, 0],
+  // Encolhe nesta ordem: lista aberta, cartões de concluídos, cartão completo, curto e, por fim, quem está rodando.
+  const all = running.length
+  const best: Level = { full: FULL_AGENTS, short: all, shown: all, cards: DONE_CARDS, isOpen: d.done.isOpen }
+  const small: Level = { ...best, cards: 0, isOpen: false }
+  const levels: Level[] = [
+    best,
+    { ...best, isOpen: false },
+    small,
+    ...[8, 4, 0].map(full => ({ ...small, full })),
+    ...[40, 30, 20, 10, 0].map(short => ({ ...small, full: 0, short })),
   ]
-  for (const level of levels) {
-    const drawn = tree(...level)
-    if (JSON.stringify(drawn).length <= MAX_TREE) return drawn
-  }
   // Centenas de ajudantes: os últimos viram uma contagem, para o painel nunca sumir.
-  for (let shown = Math.min(all, 200); shown > 0; shown -= 20) {
-    const drawn = tree(0, 0, shown)
+  for (let shown = Math.min(all, 200); shown > 0; shown -= 20) levels.push({ ...small, full: 0, short: 0, shown: shown - 1 })
+  for (const level of levels) {
+    const drawn = tree(level)
     if (JSON.stringify(drawn).length <= MAX_TREE) return drawn
   }
-  return tree(0, 0, 0)
+  return tree({ ...small, full: 0, short: 0, shown: 0 })
 }

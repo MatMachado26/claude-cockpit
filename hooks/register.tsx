@@ -6,7 +6,7 @@ import type { MascotState, WalkPos } from './mascot'
 import { prettyModel, safe, secondOf } from './format'
 import { cardWidth, drawPanel } from './panel'
 import { noteContext, noteServers, registerBar, resetBar } from './bar'
-import type { AgentRow, BgJob, Live, LogLine, Mood, Task, Usage, Limit } from '../types'
+import type { AgentRow, BgJob, Live, LogLine, Mood, Task, TeamDone, Usage, Limit } from '../types'
 
 const PANE = 'cockpit'
 const TITLE = 'Cockpit do Claude'
@@ -28,10 +28,13 @@ const DEFAULT_AGENT: AgentRow = {
   plan: [], isBackground: false,
 }
 
+const DEFAULT_TEAM: TeamDone = { foldedBefore: 0, isOpen: false, dropped: { n: 0, failed: 0, errors: 0 } }
+
 const live = atom({ plugin: 'cockpit', key: 'live' } as const, DEFAULT_LIVE)
 const usage = atom({ plugin: 'cockpit', key: 'usage' } as const, DEFAULT_USAGE)
 const log = atom({ plugin: 'cockpit', key: 'log' } as const, [] as LogLine[])
 const agents = atom({ plugin: 'cockpit', key: 'agents' } as const, [] as AgentRow[])
+const team = atom({ plugin: 'cockpit', key: 'team' } as const, DEFAULT_TEAM)
 const tasks = atom({ plugin: 'cockpit', key: 'tasks' } as const, [] as Task[])
 const bg = atom({ plugin: 'cockpit', key: 'bg' } as const, [] as BgJob[])
 const anim = atom({ plugin: 'cockpit', key: 'anim' } as const, 0)
@@ -327,6 +330,7 @@ async function resetState($: EngineInterface) {
   await update($, live, () => ({ ...DEFAULT_LIVE, sessionStartedAt: now }))
   await update($, log, () => [])
   await update($, agents, () => [])
+  await update($, team, () => DEFAULT_TEAM)
   await update($, tasks, () => [])
   await update($, bg, () => [])
   await update($, anim, () => 0)
@@ -404,7 +408,11 @@ export const register: Register = on => {
       turnStartedAt: now, turnEndedAt: null, steps: 0, turns: x.turns + 1,
       prompt: asked ? clean(asked, 120) : x.prompt,
     }))
-    if (asked) await update($, tasks, () => [])
+    if (asked) {
+      await update($, tasks, () => [])
+      // Pedido novo: os concluídos até aqui passam para a linha-resumo.
+      await update($, team, t => ({ ...DEFAULT_TEAM, ...t, foldedBefore: now, isOpen: false }))
+    }
     await say($, isNotice ? '🌙' : '💬', isNotice ? 'Uma tarefa em segundo plano deu notícia' : asked ? `Você pediu: ${clean(asked, 60)}` : 'Novo pedido')
     return next(e)
   })
@@ -521,13 +529,31 @@ export const register: Register = on => {
         isBackground: e.background === true,
       }
       if (e.resume) earlyEnds.delete(id)
+      let gone: AgentRow[] = []
       await update($, agents, l => {
+        gone = []
         const end = earlyEnds.get(id)
         const ended = end ? { isDone: true, endedAt: end.at, last: end.last } : {}
         const known = l.find(a => a.id === id)
         if (known) return l.map(a => (a.id === id ? { ...a, isDone: false, endedAt: null, ...ended } : a))
-        return keepRunning([...l, { ...row, ...ended }], a => !a.isDone, 40)
+        const all = [...l, { ...row, ...ended }]
+        // Acima do teto saem os que terminaram há mais tempo.
+        gone = all.filter(a => a.isDone).sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0)).slice(0, Math.max(0, all.length - 40))
+        return all.filter(a => !gone.includes(a))
       })
+      if (gone.length > 0) {
+        await update($, team, t => {
+          const d = { ...DEFAULT_TEAM, ...t }.dropped
+          return {
+            ...DEFAULT_TEAM, ...t,
+            dropped: {
+              n: d.n + gone.length,
+              failed: d.failed + gone.filter(a => a.last.startsWith('✖')).length,
+              errors: d.errors + gone.reduce((sum, a) => sum + a.errors, 0),
+            },
+          }
+        })
+      }
       await say($, '🤖', `Ajudante começou: ${row.description || row.type}`)
     }
     await note().catch(() => undefined)
@@ -594,6 +620,7 @@ export const register: Register = on => {
     const x = scrub({ ...DEFAULT_LIVE, ...l })
     const ags = scrub(rawAgents).map(a => ({ ...DEFAULT_AGENT, ...a, plan: Array.isArray(a.plan) ? a.plan : [] }))
     const allJobs = scrub(await read($, bg))
+    const done = { ...DEFAULT_TEAM, ...(await read($, team)) }
     const bgRunning = allJobs.filter(j => j.status === 'running').length
     // bodyColumns é a largura do painel; viewport.columns, no terminal, é a da conversa.
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 48
@@ -636,6 +663,7 @@ export const register: Register = on => {
     )
     return drawPanel(els, useSvg && 'Svg' in els ? els.Svg : null, mascotRow, {
       x, u, entries: scrub(lines), agents: ags, plan: tasksNow, jobs: allJobs,
+      done, onToggleDone: () => update($, team, t => ({ ...DEFAULT_TEAM, ...t, isOpen: !t.isOpen })),
       now, cols, version: await loadVersion($), isBusy, isWaiting, stageLabel, mood,
     })
   })

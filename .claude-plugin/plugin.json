@@ -1,1 +1,1 @@
-{ "name": "cockpit", "version": "1.0.0", "description": "Painel ilustrativo inspirado no Flightdeck: avatar animado do Claude, o que a IA está fazendo, modelo, agentes, tempo, contexto e custo", "types": "./types/index.d.ts" }
+{ "name": "cockpit", "version": "1.0.1", "description": "Painel ilustrativo inspirado no Flightdeck: avatar animado do Claude, o que a IA está fazendo, modelo, agentes, tempo, contexto e custo", "types": "./types/index.d.ts" }

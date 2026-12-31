@@ -90,7 +90,7 @@ test('contexto e ajudantes em tokens, sem porcentagem de contexto; compactaçõe
   }
 })
 
-test('12 e 40 ajudantes: todos aparecem com barra, no máximo 3 Svg e árvore abaixo do limite', async ($, on) => {
+test('12 e 40 ajudantes: todos os rodando aparecem, 4 concluídos em cartão, no máximo 3 Svg e árvore abaixo do limite', async ($, on) => {
   await boot($, on, { usage: { context: { percent: 1, tokens: 9, window: 100 }, rateLimits: [{ kind: 'five_hour', percentUsed: 83 }] } })
   for (let i = 0; i < 20; i++) await $.tool.call({ tool: 'Monitor', description: `vigia ${i} ${'com um nome comprido '.repeat(4)}`, tool_use_id: `m${i}` } as never)
   for (let i = 0; i < 40; i++) {
@@ -101,9 +101,11 @@ test('12 e 40 ajudantes: todos aparecem com barra, no máximo 3 Svg e árvore ab
     for (const surface of ['desktop', 'terminal'] as const) {
       for (const cols of [32, 80]) {
         const { nodes, texts, all, svgs } = await draw($, surface, cols)
-        for (let j = 0; j <= i; j++) expect(all).toContain(`tarefa-${j}.`)
-        // Com muitos ajudantes os encerrados viram um só Text (sem barra); o rótulo continua lá.
-        expect(texts.filter(t => /^(em andamento|feito)( ·|$)/.test(t) || /^.+\n.+\n  (em andamento|feito)/.test(t))).toHaveLength(i + 1)
+        for (let j = 0; j <= i; j += 2) expect(all).toContain(`tarefa-${j}.`)
+        const running = Math.floor(i / 2) + 1
+        const finished = i + 1 - running
+        expect(all).toContain(`${finished - 4} concluídos antes`)
+        expect(texts.filter(t => /^(em andamento|feito)( ·|$)/.test(t) || /^.+\n.+\n  (em andamento|feito)/.test(t))).toHaveLength(running + 4)
         expect(svgs.filter(n => !isBar(n)).length).toBeLessThanOrEqual(3)
         // A raiz sem os campos só de teste (`text` repete o conteúdo em todo nível).
         const size = JSON.stringify(nodes[0], (k, v) => (k === 'text' || k === 'key' ? undefined : v)).length
@@ -180,7 +182,7 @@ test('o 13º ajudante mostra esforço legível, erros e último passo, em 32 e 8
   }
 })
 
-test('70 ajudantes rodando no pior caso: todos aparecem, com esforço, e a árvore cabe', async ($, on) => {
+test('70 ajudantes rodando no pior caso: todos aparecem em cartão e a árvore cabe', async ($, on) => {
   await crowd($, on, 70)
   for (const cols of [32, 80]) {
     for (const surface of ['desktop', 'terminal'] as const) {
@@ -188,9 +190,8 @@ test('70 ajudantes rodando no pior caso: todos aparecem, com esforço, e a árvo
       for (let i = 0; i < 70; i++) expect(all).toContain(`t${i}. `)
       // Um Text cortado com reticências só mostra a primeira linha: nunca pode ter várias.
       expect(nodes.filter(n => n.type === 'Text' && n.text.includes('\n') && n.props.wrap === 'truncate')).toHaveLength(0)
-      expect(all.split('alto').length - 1).toBeGreaterThanOrEqual(70)
-      expect(all).toContain('↳ ')
-      expect(all).toContain('1 erro')
+      expect(all).not.toContain('rodando…')
+      expect(all).not.toContain('… +70')
       expect(sizeOf(nodes[0])).toBeLessThan(95_000)
     }
   }
@@ -250,7 +251,8 @@ test('32 e 64 colunas: esforço e tokens não saem cortados', async ($, on) => {
   await boot($, on)
   await spawn($, 0)
   await step($, 'a0')
-  await complete($, 'a0')
+  await spawn($, 1)
+  await complete($, 'a1')
   for (const cols of [32, 64]) {
     const { texts, all } = await draw($, 'desktop', cols)
     expect(all).toContain('Sonnet 5.6 · alto')
@@ -286,4 +288,53 @@ test('servidor em segundo plano não mantém o turno contando; acima de 1h os te
   // Três caixas por linha: "passos" é a última da primeira fileira.
   const rows = nodes.filter(n => n.type === 'Box' && n.props.columnGap === 1 && n.text.includes('turno'))
   expect(rows.some(n => n.text.includes('passos') && !n.text.includes('turnos'))).toBe(true)
+})
+
+test('concluídos: 4 cartões e uma linha; [Ver] abre a lista; pedido novo recolhe todos; descartados continuam na conta', async ($, on) => {
+  let now = 1_000_000
+  on('command.register', () => ({ value: { command: 'cockpit' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('clock.now', () => ({ value: now }))
+  on('clock.every', () => ({ value: {} }))
+  on('session.usage', () => ({ value: null }))
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer ?? '' }))
+  let spawned = 0
+  on('agent.spawn', () => ({ agentId: `a${spawned++}`, model: 'claude-sonnet-5-6' }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (let i = 0; i < 33; i++) {
+    await spawn($, i)
+    now += 1_000
+    if (i >= 6) await complete($, `a${i}`, i === 6 ? 'error' : 'answer')
+  }
+  // Faixas laterais dos cartões de ajudante (a linha-resumo é contada junto).
+  const stripes = (nodes: any[]) => nodes.filter(n => n.type === 'Box' && n.props.width === 0.5 && ['#22d3ee', '#86efac', '#e5534b'].includes(n.props.backgroundColor)).length
+  const before = await draw($, 'desktop')
+  expect(before.all).toContain('6 ativos · 27 prontos')
+  expect(before.all).toContain('✔ 23 concluídos antes · 1 falhou')
+  for (const i of [29, 30, 31, 32]) expect(before.all).toContain(`tarefa-${i}.`)
+  expect(before.all).not.toContain('tarefa-28.')
+  const count = stripes(before.nodes)
+
+  const pane = await $.ui.mount({ ...PANE, viewport: { columns: 200, rows: 60 }, surface: 'desktop' })
+  await pane.press({ key: 'team:done' })
+  await pane.unmount()
+  const open = await draw($, 'desktop')
+  expect(open.all).toContain('Ocultar')
+  expect(open.all).toContain('✖ tarefa-6.')
+  expect(open.all).toContain('… +3')
+
+  now += 1_000
+  await $.turn.start({ text: 'outro pedido', turnId: 'u' })
+  const after = await draw($, 'desktop')
+  expect(after.all).toContain('27 concluídos antes')
+  expect(after.all).not.toContain('Ocultar')
+  expect(stripes(after.nodes)).toBe(count - 4)
+
+  // Acima de 40 linhas saem os concluídos mais antigos, mas a conta não muda.
+  for (let i = 33; i < 45; i++) await spawn($, i)
+  const full = await draw($, 'desktop')
+  expect(full.all).toContain('18 ativos · 27 prontos')
+  expect(full.all).toContain('27 concluídos antes · 1 falhou')
 })

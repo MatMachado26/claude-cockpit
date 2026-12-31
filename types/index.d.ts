@@ -12,6 +12,8 @@ export type BgJob = {
   id: string; kind: 'shell' | 'monitor' | 'workflow'; label: string; taskId: string
   startedAt: number; endedAt: number | null; status: 'running' | 'completed' | 'failed' | 'killed'
 }
+/** Concluídos: o que já virou linha-resumo, a lista aberta e os descartados do teto de linhas. */
+export type TeamDone = { foldedBefore: number; isOpen: boolean; dropped: { n: number; failed: number; errors: number } }
 export type Task = { text: string; status: 'pending' | 'in_progress' | 'completed' }
 export type Live = {
   mood: Mood
@@ -44,7 +46,7 @@ export type Usage = { pct: number | null; tokens: number | null; window: number 
 
 declare module 'claude-code' {
   interface PluginState {
-    cockpit: { live: Live; usage: Usage; log: LogLine[]; agents: AgentRow[]; tasks: Task[]; bg: BgJob[]; anim: number; bar: Bar; barCtx: BarCtx | null; servers: string[]
+    cockpit: { live: Live; usage: Usage; log: LogLine[]; agents: AgentRow[]; team: TeamDone; tasks: Task[]; bg: BgJob[]; anim: number; bar: Bar; barCtx: BarCtx | null; servers: string[]
  tick: number }
   }
 }
